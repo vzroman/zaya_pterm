@@ -10,6 +10,9 @@
   }
 }).
 
+%% Must match ?BYPASS_BATCH_SIZE in zaya_pterm.erl
+-define(BYPASS_BATCH_SIZE, 100).
+
 -export([
   all/0,
   groups/0,
@@ -25,16 +28,20 @@
   default_pool_created_test/1,
   service_api_and_info_test/1,
   low_level_api_test/1,
+  write_bypass_threshold_test/1,
+  delete_bypass_threshold_test/1,
   iterator_navigation_test/1,
   find_query_variants_test/1,
   fold_and_copy_test/1,
   dump_batch_and_pool_batch_test/1,
   transaction_api_test/1,
+  commit_bypass_threshold_test/1,
   prepare_rollback_roundtrip_test/1,
   prepare_rollback_unchanged_write_test/1,
   is_persistent_test/1,
   failed_update_releases_lock_test/1,
-  concurrent_write_callers_test/1
+  concurrent_write_callers_test/1,
+  concurrent_mixed_size_callers_test/1
 ]).
 
 all()->
@@ -55,16 +62,20 @@ mode_tests()->
   [
     service_api_and_info_test,
     low_level_api_test,
+    write_bypass_threshold_test,
+    delete_bypass_threshold_test,
     iterator_navigation_test,
     find_query_variants_test,
     fold_and_copy_test,
     dump_batch_and_pool_batch_test,
     transaction_api_test,
+    commit_bypass_threshold_test,
     prepare_rollback_roundtrip_test,
     prepare_rollback_unchanged_write_test,
     is_persistent_test,
     failed_update_releases_lock_test,
-    concurrent_write_callers_test
+    concurrent_write_callers_test,
+    concurrent_mixed_size_callers_test
   ].
 
 init_per_suite(Config)->
@@ -155,6 +166,48 @@ low_level_api_test(Config)->
       ?assertEqual([], zaya_pterm:read(Ref, [3, 42]))
     end
   ).
+
+write_bypass_threshold_test(Config)->
+  Stored = with_ref(
+    Config,
+    fun(Ref)->
+      [
+        begin
+          KVs = [{{Size, Index}, Index} || Index <- lists:seq(1, Size)],
+          ?assertEqual(
+            expected_pool_calls(Config, Size),
+            pool_calls(fun()-> ok = zaya_pterm:write(Ref, KVs) end)
+          ),
+          ?assertEqual(KVs, zaya_pterm:read(Ref, keys(KVs)))
+        end
+       || Size <- threshold_sizes()
+      ],
+      zaya_pterm:find(Ref, #{})
+    end
+  ),
+  ?assertEqual(lists:sum(threshold_sizes()), length(Stored)).
+
+delete_bypass_threshold_test(Config)->
+  Stored = with_ref(
+    Config,
+    fun(Ref)->
+      [
+        begin
+          Keys = [{Size, Index} || Index <- lists:seq(1, Size)],
+          Kept = [{{Size, kept}, kept}],
+          ok = zaya_pterm:write(Ref, Kept ++ [{Key, value} || Key <- Keys]),
+          ?assertEqual(
+            expected_pool_calls(Config, Size),
+            pool_calls(fun()-> ok = zaya_pterm:delete(Ref, Keys) end)
+          ),
+          ?assertEqual(Kept, zaya_pterm:read(Ref, keys(Kept) ++ Keys))
+        end
+       || Size <- threshold_sizes()
+      ],
+      zaya_pterm:find(Ref, #{})
+    end
+  ),
+  ?assertEqual(length(threshold_sizes()), length(Stored)).
 
 iterator_navigation_test(Config)->
   with_ref(
@@ -347,6 +400,47 @@ transaction_api_test(Config)->
     end
   ).
 
+commit_bypass_threshold_test(Config)->
+  Limit = ?BYPASS_BATCH_SIZE,
+  Half = Limit div 2,
+  %% the limit applies to both lists together
+  Cases = [
+    {Limit, 0}, {0, Limit}, {Half, Limit - Half},
+    {Limit, 1}, {1, Limit}, {Limit + 1, 0}, {0, Limit + 1}, {Limit, Limit}
+  ],
+  with_ref(
+    Config,
+    fun(Ref)->
+      [
+        begin
+          Write = [{{Case, write, Index}, new} || Index <- lists:seq(1, WriteSize)],
+          Delete = [{Case, delete, Index} || Index <- lists:seq(1, DeleteSize)],
+          ok = zaya_pterm:write(Ref, [{Key, old} || Key <- Delete]),
+          ?assertEqual(
+            expected_pool_calls(Config, WriteSize + DeleteSize),
+            pool_calls(fun()-> ok = zaya_pterm:commit(Ref, Write, Delete) end)
+          ),
+          ?assertEqual(Write, zaya_pterm:read(Ref, keys(Write) ++ Delete))
+        end
+       || {WriteSize, DeleteSize} = Case <- Cases
+      ],
+
+      %% a key in both lists ends up deleted, pooled or not
+      [
+        begin
+          Write = [{{both, Size, Index}, new} || Index <- lists:seq(1, Size)],
+          [{Both, new} | Rest] = Write,
+          ?assertEqual(
+            expected_pool_calls(Config, Size + 1),
+            pool_calls(fun()-> ok = zaya_pterm:commit(Ref, Write, [Both]) end)
+          ),
+          ?assertEqual(Rest, zaya_pterm:read(Ref, keys(Write)))
+        end
+       || Size <- [Limit - 1, Limit]
+      ]
+    end
+  ).
+
 prepare_rollback_roundtrip_test(Config)->
   with_ref(
     Config,
@@ -432,6 +526,30 @@ concurrent_write_callers_test(Config)->
     end
   ).
 
+%% Pooled and bypassing writers run side by side, each on its own keys
+concurrent_mixed_size_callers_test(Config)->
+  Batches = [
+    [{{Size, Caller, Index}, Index} || Index <- lists:seq(1, Size)]
+   || Size <- [1 | threshold_sizes()],
+      Caller <- [1, 2]
+  ],
+  Stored = with_ref(
+    Config,
+    fun(Ref)->
+      Parent = self(),
+      [
+        spawn(fun()->
+          Parent ! {writer_result, hd(KVs), catch zaya_pterm:write(Ref, KVs)}
+        end)
+       || KVs <- Batches
+      ],
+      Results = collect_results(length(Batches), []),
+      ?assertEqual([], [Result || {_Key, Result} <- Results, Result =/= ok]),
+      zaya_pterm:find(Ref, #{})
+    end
+  ),
+  ?assertEqual(lists:sort(lists:append(Batches)), Stored).
+
 with_ref(Config, Fun)->
   Ref = zaya_pterm:create(backend_params(Config)),
   try
@@ -463,6 +581,49 @@ sample_records()->
 
 read_map(Ref, Keys)->
   maps:from_list(zaya_pterm:read(Ref, Keys)).
+
+keys(KVs)->
+  [Key || {Key, _Value} <- KVs].
+
+threshold_sizes()->
+  [
+    ?BYPASS_BATCH_SIZE - 1,
+    ?BYPASS_BATCH_SIZE,
+    ?BYPASS_BATCH_SIZE + 1,
+    ?BYPASS_BATCH_SIZE * 5
+  ].
+
+%% Pool calls an operation on that many records has to make
+expected_pool_calls(Config, Size)->
+  case ?config(mode, Config) of
+    pool when Size =< ?BYPASS_BATCH_SIZE -> 1;
+    _ -> 0
+  end.
+
+%% Pool calls the calling process makes while it runs Fun
+pool_calls(Fun)->
+  Self = self(),
+  Tracer = spawn_link(fun()-> count_pool_calls(0) end),
+  erlang:trace_pattern({zaya_pool, call, 2}, true, [global]),
+  erlang:trace(Self, true, [call, {tracer, Tracer}]),
+  try
+    Fun()
+  after
+    erlang:trace(Self, false, [call]),
+    erlang:trace_pattern({zaya_pool, call, 2}, false, [global])
+  end,
+  Delivered = erlang:trace_delivered(Self),
+  receive {trace_delivered, Self, Delivered}-> ok end,
+  Tracer ! {count, Self},
+  receive {pool_calls, Tracer, Count}-> Count end.
+
+count_pool_calls(Count)->
+  receive
+    {trace, _Pid, call, {zaya_pool, call, _Args}}->
+      count_pool_calls(Count + 1);
+    {count, From}->
+      From ! {pool_calls, self(), Count}
+  end.
 
 collect_results(0, Results)->
   Results;

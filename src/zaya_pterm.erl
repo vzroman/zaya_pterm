@@ -75,6 +75,7 @@
 -define(ref(Ref),{?MODULE, Ref}).
 -define(none, {?MODULE, undefined}).
 -define(locks(Ref), binary_to_atom( unicode:characters_to_binary(io_lib:format("~p",[Ref])), utf8) ).
+-define(BYPASS_BATCH_SIZE, 100).
 
 %%=================================================================
 %%	SERVICE
@@ -125,7 +126,8 @@ do_read(Dict, [Key|Rest])->
 do_read(_Dict,[])->
   [].
 
-write(#ref{ pool = disabled } = Ref, KVs)->
+write(#ref{ pool = Pool } = Ref, KVs)
+  when Pool =:= disabled; length(KVs) > ?BYPASS_BATCH_SIZE->
   locked_update(Ref, fun(Data)-> do_write(Data, KVs) end);
 write(#ref{ pool = Pool }, KVs)->
   zaya_pool:call(Pool, [{write, KVs}]).
@@ -136,7 +138,8 @@ do_write(Data, [])->
   Data.
 
 
-delete(#ref{ pool = disabled } = Ref, Keys)->
+delete(#ref{ pool = Pool } = Ref, Keys)
+  when Pool =:= disabled; length(Keys) > ?BYPASS_BATCH_SIZE->
   locked_update(Ref, fun(Data)-> do_delete(Data, Keys) end);
 delete(#ref{ pool = Pool }, Keys)->
   zaya_pool:call(Pool, [{delete, Keys}]).
@@ -410,7 +413,8 @@ dump_batch(Ref, KVs)->
 %%=================================================================
 %%	TRANSACTION API
 %%=================================================================
-commit(#ref{ pool = disabled } = Ref, Write, Delete)->
+commit(#ref{ pool = Pool } = Ref, Write, Delete)
+  when Pool =:= disabled; (length(Write)+length(Delete)) > ?BYPASS_BATCH_SIZE ->
   locked_update(
     Ref,
     fun(Data)->
